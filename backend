@@ -1,0 +1,597 @@
+const pool = require('../config/db');
+const bcrypt = require('bcryptjs');
+
+// Admin: get all users
+const getAllUsers = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT u.id, u.name, u.email, u.role, u.department, m.name as manager_name
+       FROM users u LEFT JOIN users m ON u.manager_id = m.id ORDER BY u.role, u.name`
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: create user
+const createUser = async (req, res) => {
+  try {
+    const { name, email, password, role, department, manager_id } = req.body;
+    const hashed = await bcrypt.hash(password, 10);
+    const result = await pool.query(
+      `INSERT INTO users (name, email, password, role, department, manager_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, name, email, role, department`,
+      [name, email, hashed, role, department, manager_id || null]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Manager: get my team members
+const getMyTeam = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, name, email, department FROM users WHERE manager_id = $1 ORDER BY name`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Get all cycles
+const getCycles = async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM goal_cycles ORDER BY year DESC');
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: create cycle
+const createCycle = async (req, res) => {
+  try {
+    const { name, year } = req.body;
+    const result = await pool.query(
+      'INSERT INTO goal_cycles (name, year) VALUES ($1,$2) RETURNING *', [name, year]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: get audit logs
+const getAuditLogs = async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 500'
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: completion dashboard
+const getCompletionDashboard = async (req, res) => {
+  try {
+    const { cycle_id, quarter } = req.query;
+    const result = await pool.query(
+      `SELECT u.name as employee_name, u.department, m.name as manager_name,
+              COUNT(g.id) as total_goals,
+              COUNT(g.id) FILTER (WHERE g.status = 'locked') as approved_goals,
+              COUNT(a.id) FILTER (WHERE a.quarter = $2) as checkins_done
+       FROM users u
+       LEFT JOIN users m ON u.manager_id = m.id
+       LEFT JOIN goals g ON g.employee_id = u.id AND g.cycle_id = $1
+       LEFT JOIN achievements a ON a.goal_id = g.id
+       WHERE u.role = 'employee'
+       GROUP BY u.id, u.name, u.department, m.name
+       ORDER BY u.name`,
+      [cycle_id, quarter || 'Q1']
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+module.exports = { getAllUsers, createUser, getMyTeam, getCycles, createCycle, getAuditLogs, getCompletionDashboard };
+
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const pool = require('../config/db');
+
+const login = async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+    const user = result.rows[0];
+    if (!user) return res.status(400).json({ message: 'Invalid credentials' });
+
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) return res.status(400).json({ message: 'Invalid credentials' });
+
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role, name: user.name },
+      process.env.JWT_SECRET,
+      { expiresIn: '24h' }
+    );
+    res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role, department: user.department } });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+const register = async (req, res) => {
+  try {
+    const { name, email, password, role, department, manager_id } = req.body;
+    const hashed = await bcrypt.hash(password, 10);
+    const result = await pool.query(
+      'INSERT INTO users (name, email, password, role, department, manager_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, name, email, role, department',
+      [name, email, hashed, role || 'employee', department, manager_id || null]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+const getMe = async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT id, name, email, role, department, manager_id FROM users WHERE id = $1',
+      [req.user.id]
+    );
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+module.exports = { login, register, getMe };
+
+const pool = require('../config/db');
+
+// Employee: get my goals
+const getMyGoals = async (req, res) => {
+  try {
+    const { cycle_id } = req.query;
+    let q = 'SELECT g.*, u.name as employee_name FROM goals g JOIN users u ON g.employee_id = u.id WHERE g.employee_id = $1';
+    const params = [req.user.id];
+    if (cycle_id) { q += ' AND g.cycle_id = $2'; params.push(cycle_id); }
+    q += ' ORDER BY g.created_at DESC';
+    const result = await pool.query(q, params);
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Employee: create goal
+const createGoal = async (req, res) => {
+  try {
+    const { cycle_id, thrust_area, title, description, uom, target, target_date, weightage } = req.body;
+
+    // Check max 8 goals
+    const count = await pool.query(
+      'SELECT COUNT(*) FROM goals WHERE employee_id = $1 AND cycle_id = $2',
+      [req.user.id, cycle_id]
+    );
+    if (parseInt(count.rows[0].count) >= 8)
+      return res.status(400).json({ message: 'Maximum 8 goals allowed per employee' });
+
+    // Check total weightage won't exceed 100
+    const sumResult = await pool.query(
+      'SELECT COALESCE(SUM(weightage),0) as total FROM goals WHERE employee_id = $1 AND cycle_id = $2',
+      [req.user.id, cycle_id]
+    );
+    const currentTotal = parseFloat(sumResult.rows[0].total);
+    if (currentTotal + parseFloat(weightage) > 100)
+      return res.status(400).json({ message: `Total weightage would exceed 100%. Current total: ${currentTotal}%` });
+
+    const result = await pool.query(
+      `INSERT INTO goals (employee_id, cycle_id, thrust_area, title, description, uom, target, target_date, weightage)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [req.user.id, cycle_id, thrust_area, title, description, uom, target, target_date || null, weightage]
+    );
+
+    await logAudit(req.user.id, req.user.name, 'CREATE_GOAL', 'goals', result.rows[0].id, null, JSON.stringify(result.rows[0]));
+    res.status(201).json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Employee: update goal (only if draft/returned)
+const updateGoal = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await pool.query('SELECT * FROM goals WHERE id = $1 AND employee_id = $2', [id, req.user.id]);
+    if (!existing.rows[0]) return res.status(404).json({ message: 'Goal not found' });
+    if (!['draft', 'returned'].includes(existing.rows[0].status))
+      return res.status(400).json({ message: 'Cannot edit goal in current status' });
+
+    const { thrust_area, title, description, uom, target, target_date, weightage } = req.body;
+
+    // Recheck weightage
+    const sumResult = await pool.query(
+      'SELECT COALESCE(SUM(weightage),0) as total FROM goals WHERE employee_id = $1 AND cycle_id = $2 AND id != $3',
+      [req.user.id, existing.rows[0].cycle_id, id]
+    );
+    const otherTotal = parseFloat(sumResult.rows[0].total);
+    if (otherTotal + parseFloat(weightage) > 100)
+      return res.status(400).json({ message: `Total weightage would exceed 100%` });
+
+    const result = await pool.query(
+      `UPDATE goals SET thrust_area=$1, title=$2, description=$3, uom=$4, target=$5, target_date=$6,
+       weightage=$7, updated_at=NOW() WHERE id=$8 RETURNING *`,
+      [thrust_area, title, description, uom, target, target_date || null, weightage, id]
+    );
+    await logAudit(req.user.id, req.user.name, 'UPDATE_GOAL', 'goals', id, JSON.stringify(existing.rows[0]), JSON.stringify(result.rows[0]));
+    res.json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Employee: submit goals for approval
+const submitGoals = async (req, res) => {
+  try {
+    const { cycle_id } = req.body;
+
+    // Validate total weightage = 100
+    const sumResult = await pool.query(
+      `SELECT COALESCE(SUM(weightage),0) as total, COUNT(*) as count
+       FROM goals WHERE employee_id = $1 AND cycle_id = $2 AND status IN ('draft','returned')`,
+      [req.user.id, cycle_id]
+    );
+    const total = parseFloat(sumResult.rows[0].total);
+    if (Math.abs(total - 100) > 0.01)
+      return res.status(400).json({ message: `Total weightage must equal 100%. Current: ${total}%` });
+
+    await pool.query(
+      `UPDATE goals SET status='submitted', updated_at=NOW()
+       WHERE employee_id=$1 AND cycle_id=$2 AND status IN ('draft','returned')`,
+      [req.user.id, cycle_id]
+    );
+    await logAudit(req.user.id, req.user.name, 'SUBMIT_GOALS', 'goals', null, null, `Submitted goals for cycle ${cycle_id}`);
+    res.json({ message: 'Goals submitted for approval' });
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Manager: get team goals
+const getTeamGoals = async (req, res) => {
+  try {
+    const { cycle_id, employee_id } = req.query;
+    let q = `SELECT g.*, u.name as employee_name, u.email as employee_email, u.department
+             FROM goals g JOIN users u ON g.employee_id = u.id
+             WHERE u.manager_id = $1`;
+    const params = [req.user.id];
+    if (cycle_id) { q += ` AND g.cycle_id = $${params.length+1}`; params.push(cycle_id); }
+    if (employee_id) { q += ` AND g.employee_id = $${params.length+1}`; params.push(employee_id); }
+    q += ' ORDER BY u.name, g.created_at';
+    const result = await pool.query(q, params);
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Manager: approve/return goal
+const reviewGoal = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { action, manager_comment, target, weightage } = req.body; // action: 'approve' | 'return'
+
+    const existing = await pool.query(
+      `SELECT g.* FROM goals g JOIN users u ON g.employee_id = u.id
+       WHERE g.id = $1 AND u.manager_id = $2`, [id, req.user.id]
+    );
+    if (!existing.rows[0]) return res.status(404).json({ message: 'Goal not found' });
+
+    const newStatus = action === 'approve' ? 'locked' : 'returned';
+    const updates = { target: target || existing.rows[0].target, weightage: weightage || existing.rows[0].weightage };
+
+    const result = await pool.query(
+      `UPDATE goals SET status=$1, manager_comment=$2, target=$3, weightage=$4, updated_at=NOW()
+       WHERE id=$5 RETURNING *`,
+      [newStatus, manager_comment, updates.target, updates.weightage, id]
+    );
+    await logAudit(req.user.id, req.user.name, `${action.toUpperCase()}_GOAL`, 'goals', id, existing.rows[0].status, newStatus);
+    res.json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: get all goals
+const getAllGoals = async (req, res) => {
+  try {
+    const { cycle_id } = req.query;
+    let q = `SELECT g.*, u.name as employee_name, u.email as employee_email, u.department,
+             m.name as manager_name FROM goals g
+             JOIN users u ON g.employee_id = u.id
+             LEFT JOIN users m ON u.manager_id = m.id`;
+    const params = [];
+    if (cycle_id) { q += ' WHERE g.cycle_id = $1'; params.push(cycle_id); }
+    q += ' ORDER BY u.name, g.created_at';
+    const result = await pool.query(q, params);
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: unlock a goal
+const unlockGoal = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await pool.query(
+      `UPDATE goals SET status='approved', updated_at=NOW() WHERE id=$1 RETURNING *`, [id]
+    );
+    await logAudit(req.user.id, req.user.name, 'ADMIN_UNLOCK_GOAL', 'goals', id, 'locked', 'approved');
+    res.json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: push shared goal to employees
+const pushSharedGoal = async (req, res) => {
+  try {
+    const { cycle_id, thrust_area, title, description, uom, target, weightage, employee_ids } = req.body;
+    const created = [];
+    for (const emp_id of employee_ids) {
+      const r = await pool.query(
+        `INSERT INTO goals (employee_id, cycle_id, thrust_area, title, description, uom, target, weightage, status, is_shared)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'locked',true) RETURNING *`,
+        [emp_id, cycle_id, thrust_area, title, description, uom, target, weightage]
+      );
+      created.push(r.rows[0]);
+    }
+    res.status(201).json(created);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+async function logAudit(userId, userName, action, table, recordId, oldVal, newVal) {
+  await pool.query(
+    `INSERT INTO audit_logs (user_id, user_name, action, table_name, record_id, old_value, new_value)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [userId, userName, action, table, recordId, oldVal, newVal]
+  ).catch(() => {});
+}
+
+module.exports = { getMyGoals, createGoal, updateGoal, submitGoals, getTeamGoals, reviewGoal, getAllGoals, unlockGoal, pushSharedGoal };
+
+const pool = require('../config/db');
+
+// Compute score based on UoM
+function computeScore(uom, target, actual, targetDate, actualDate) {
+  if (uom === 'numeric_min') return target > 0 ? Math.min((actual / target) * 100, 150) : 0;
+  if (uom === 'numeric_max') return actual > 0 ? Math.min((target / actual) * 100, 150) : 100;
+  if (uom === 'zero') return actual === 0 ? 100 : 0;
+  if (uom === 'timeline') {
+    if (!targetDate || !actualDate) return 0;
+    const t = new Date(targetDate), a = new Date(actualDate);
+    return a <= t ? 100 : Math.max(0, 100 - ((a - t) / (1000 * 60 * 60 * 24)) * 2);
+  }
+  return 0;
+}
+
+// Employee: log/update quarterly achievement
+const upsertAchievement = async (req, res) => {
+  try {
+    const { goal_id, quarter, actual_value, actual_date, progress_status, employee_notes } = req.body;
+
+    // Verify goal belongs to this employee
+    const goal = await pool.query('SELECT * FROM goals WHERE id = $1 AND employee_id = $2', [goal_id, req.user.id]);
+    if (!goal.rows[0]) return res.status(404).json({ message: 'Goal not found' });
+    if (goal.rows[0].status !== 'locked') return res.status(400).json({ message: 'Can only log achievements for approved/locked goals' });
+
+    const score = computeScore(goal.rows[0].uom, goal.rows[0].target, actual_value, goal.rows[0].target_date, actual_date);
+
+    const result = await pool.query(
+      `INSERT INTO achievements (goal_id, quarter, actual_value, actual_date, progress_status, computed_score, employee_notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (goal_id, quarter) DO UPDATE SET
+         actual_value=$3, actual_date=$4, progress_status=$5, computed_score=$6,
+         employee_notes=$7, updated_at=NOW()
+       RETURNING *`,
+      [goal_id, quarter, actual_value, actual_date || null, progress_status, score, employee_notes]
+    );
+    res.json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Get achievements for my goals
+const getMyAchievements = async (req, res) => {
+  try {
+    const { cycle_id } = req.query;
+    const result = await pool.query(
+      `SELECT a.*, g.title as goal_title, g.thrust_area, g.uom, g.target, g.weightage, g.target_date
+       FROM achievements a JOIN goals g ON a.goal_id = g.id
+       WHERE g.employee_id = $1 ${cycle_id ? 'AND g.cycle_id = $2' : ''}
+       ORDER BY g.title, a.quarter`,
+      cycle_id ? [req.user.id, cycle_id] : [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Manager: get team achievements
+const getTeamAchievements = async (req, res) => {
+  try {
+    const { cycle_id, employee_id, quarter } = req.query;
+    let q = `SELECT a.*, g.title as goal_title, g.thrust_area, g.uom, g.target, g.weightage,
+             u.name as employee_name, u.department
+             FROM achievements a
+             JOIN goals g ON a.goal_id = g.id
+             JOIN users u ON g.employee_id = u.id
+             WHERE u.manager_id = $1`;
+    const params = [req.user.id];
+    if (cycle_id) { q += ` AND g.cycle_id = $${params.length+1}`; params.push(cycle_id); }
+    if (employee_id) { q += ` AND g.employee_id = $${params.length+1}`; params.push(employee_id); }
+    if (quarter) { q += ` AND a.quarter = $${params.length+1}`; params.push(quarter); }
+    q += ' ORDER BY u.name, g.title, a.quarter';
+    const result = await pool.query(q, params);
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Manager: add check-in comment
+const addCheckin = async (req, res) => {
+  try {
+    const { employee_id, cycle_id, quarter, comment } = req.body;
+    const result = await pool.query(
+      `INSERT INTO checkins (manager_id, employee_id, cycle_id, quarter, comment)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [req.user.id, employee_id, cycle_id, quarter, comment]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+// Admin: full achievement report
+const getReport = async (req, res) => {
+  try {
+    const { cycle_id } = req.query;
+    const result = await pool.query(
+      `SELECT u.name as employee_name, u.department, m.name as manager_name,
+              g.thrust_area, g.title, g.uom, g.target, g.weightage,
+              a.quarter, a.actual_value, a.computed_score, a.progress_status
+       FROM goals g
+       JOIN users u ON g.employee_id = u.id
+       LEFT JOIN users m ON u.manager_id = m.id
+       LEFT JOIN achievements a ON g.id = a.goal_id
+       WHERE g.cycle_id = $1
+       ORDER BY u.name, g.title, a.quarter`,
+      [cycle_id]
+    );
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ message: err.message }); }
+};
+
+module.exports = { upsertAchievement, getMyAchievements, getTeamAchievements, addCheckin, getReport };
+
+const { Pool } = require('pg');
+require('dotenv').config();
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
+});
+
+module.exports = pool;
+
+-- AtomQuest Goal Setting & Tracking Portal
+-- Full Database Schema
+
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- USERS TABLE
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name VARCHAR(255) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  password VARCHAR(255) NOT NULL,
+  role VARCHAR(20) NOT NULL CHECK (role IN ('employee', 'manager', 'admin')),
+  department VARCHAR(255),
+  manager_id UUID REFERENCES users(id),
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- GOAL CYCLES TABLE
+CREATE TABLE IF NOT EXISTS goal_cycles (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name VARCHAR(255) NOT NULL,
+  year INT NOT NULL,
+  status VARCHAR(20) DEFAULT 'active' CHECK (status IN ('active', 'closed')),
+  goal_setting_open BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- GOALS TABLE
+CREATE TABLE IF NOT EXISTS goals (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  employee_id UUID NOT NULL REFERENCES users(id),
+  cycle_id UUID NOT NULL REFERENCES goal_cycles(id),
+  thrust_area VARCHAR(255) NOT NULL,
+  title VARCHAR(500) NOT NULL,
+  description TEXT,
+  uom VARCHAR(20) NOT NULL CHECK (uom IN ('numeric_min', 'numeric_max', 'timeline', 'zero')),
+  target NUMERIC,
+  target_date DATE,
+  weightage NUMERIC NOT NULL CHECK (weightage >= 10 AND weightage <= 100),
+  status VARCHAR(20) DEFAULT 'draft' CHECK (status IN ('draft', 'submitted', 'approved', 'returned', 'locked')),
+  is_shared BOOLEAN DEFAULT false,
+  shared_from UUID REFERENCES goals(id),
+  manager_comment TEXT,
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- ACHIEVEMENTS TABLE (quarterly check-ins)
+CREATE TABLE IF NOT EXISTS achievements (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  goal_id UUID NOT NULL REFERENCES goals(id),
+  quarter VARCHAR(10) NOT NULL CHECK (quarter IN ('Q1', 'Q2', 'Q3', 'Q4')),
+  actual_value NUMERIC,
+  actual_date DATE,
+  progress_status VARCHAR(20) DEFAULT 'not_started' CHECK (progress_status IN ('not_started', 'on_track', 'completed')),
+  computed_score NUMERIC,
+  employee_notes TEXT,
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW(),
+  UNIQUE(goal_id, quarter)
+);
+
+-- MANAGER CHECK-INS TABLE
+CREATE TABLE IF NOT EXISTS checkins (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  manager_id UUID NOT NULL REFERENCES users(id),
+  employee_id UUID NOT NULL REFERENCES users(id),
+  cycle_id UUID NOT NULL REFERENCES goal_cycles(id),
+  quarter VARCHAR(10) NOT NULL,
+  comment TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- AUDIT TRAIL TABLE
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID REFERENCES users(id),
+  user_name VARCHAR(255),
+  action VARCHAR(255) NOT NULL,
+  table_name VARCHAR(100),
+  record_id UUID,
+  old_value TEXT,
+  new_value TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- SEED DATA
+
+-- Default admin user (password: Admin@123)
+INSERT INTO users (name, email, password, role, department) VALUES
+('Admin HR', 'admin@atomquest.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 'HR')
+ON CONFLICT (email) DO NOTHING;
+
+-- Default manager (password: Manager@123)
+INSERT INTO users (name, email, password, role, department) VALUES
+('Rajesh Kumar', 'manager@atomquest.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'manager', 'Engineering')
+ON CONFLICT (email) DO NOTHING;
+
+-- Default employee (password: Employee@123)  
+-- manager_id will be updated after manager is inserted
+INSERT INTO users (name, email, password, role, department) VALUES
+('Priya Sharma', 'employee@atomquest.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'employee', 'Engineering')
+ON CONFLICT (email) DO NOTHING;
+
+-- Link employee to manager
+UPDATE users SET manager_id = (SELECT id FROM users WHERE email = 'manager@atomquest.com')
+WHERE email = 'employee@atomquest.com';
+
+-- Default cycle
+INSERT INTO goal_cycles (name, year, status, goal_setting_open) VALUES
+('FY 2026', 2026, 'active', true)
+ON CONFLICT DO NOTHING;
+
+const jwt = require('jsonwebtoken');
+
+const auth = (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ message: 'No token provided' });
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ message: 'Invalid token' });
+  }
+};
+
+const role = (...roles) => (req, res, next) => {
+  if (!roles.includes(req.user.role))
+    return res.status(403).json({ message: 'Access denied' });
+  next();
+};
+
+module.exports = { auth, role };
